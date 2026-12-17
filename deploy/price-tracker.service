@@ -1,0 +1,34 @@
+[Unit]
+Description=Price Tracker FastAPI backend (single worker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricetracker
+Group=pricetracker
+WorkingDirectory=/opt/price-tracker/backend
+EnvironmentFile=/opt/price-tracker/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/price-tracker/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --log-level info
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGINT
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/price-tracker
+
+[Install]
+WantedBy=multi-user.target

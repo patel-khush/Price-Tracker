@@ -1,0 +1,29 @@
+# Secrets & Firebase Admin Keys (NEVER commit these)
+.env
+.env.*
+!.env.example
+serviceAccountKey*.json
+*firebase-adminsdk*.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+.pytest_cache/
+
+# Android / Gradle / IntelliJ
+android/.gradle/
+android/.idea/
+android/local.properties
+android/**/build/
+*.iml
+*.keystore
+*.jks
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/

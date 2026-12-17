@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "774894728523",
+    "project_id": "price-tracker-04",
+    "storage_bucket": "price-tracker-04.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:774894728523:android:f815dd5b8e79bee221e4ce",
+        "android_client_info": {
+          "package_name": "com.khush.pricetracker"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDe6aMeTd_hjlx4KN4smWdrdSzNQoOBIIw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
