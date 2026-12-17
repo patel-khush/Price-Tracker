@@ -221,6 +221,10 @@ class PriceWorker:
         if int(data.get("subscriber_count", 1) or 0) <= 0:
             self._tracked.pop(product_id, None)
             return
+        domain = str(data.get("domain") or domain_of(url)).lower()
+        if data.get("fetch_mode") == "client" or domain == "flipkart.com" or domain.endswith(".flipkart.com"):
+            self._tracked.pop(product_id, None)
+            return
         tier = "priority" if data.get("poll_tier") == "priority" else "standard"
         now = time.monotonic()
         existing = self._tracked.get(product_id)

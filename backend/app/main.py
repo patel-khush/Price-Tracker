@@ -25,9 +25,10 @@ from google.cloud.firestore_v1.base_query import FieldFilter  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from app.normalizer import InvalidProductURL, canonicalize  # noqa: E402
-from app.notifier import ensure_firebase_app  # noqa: E402
+from app.notifier import ensure_firebase_app, notify_price_drop  # noqa: E402
 from app.scraper import (  # noqa: E402
     BlockedError,
+    DomainPausedError,
     PriceNotFoundError,
     create_session,
     resolve_short_url,
@@ -117,6 +118,17 @@ class WatchRequest(BaseModel):
     is_priority: bool = False
 
 
+class ClientSnapshotRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+    title: str = Field(..., min_length=1, max_length=500)
+    price: float = Field(..., gt=0, le=1_000_000_000, allow_inf_nan=False)
+    image_url: Optional[str] = Field(default=None, max_length=2048)
+    in_stock: bool = True
+    target_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    currency: str = Field(default="INR", min_length=1, max_length=8)
+    is_priority: bool = False
+
+
 class WatchResponse(BaseModel):
     product_id: str
     title: str
@@ -187,6 +199,27 @@ def _poll_tier(priority_count: int) -> str:
     return "priority" if priority_count > 0 else "standard"
 
 
+def _sanitize_image_url(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    if urlsplit(cleaned).scheme.lower() in ("http", "https"):
+        return cleaned
+    return ""
+
+
+def _count_priority_watches(db: Any, uid: str) -> int:
+    docs = (
+        db.collection("users")
+        .document(uid)
+        .collection("watches")
+        .where(filter=FieldFilter("is_priority", "==", True))
+        .limit(MAX_PRIORITY_WATCHES)
+        .get()
+    )
+    return len(list(docs))
+
+
 # --------------------------------------------------------------------------- #
 # POST /api/v1/watch
 # --------------------------------------------------------------------------- #
@@ -207,6 +240,9 @@ async def create_watch(
         resolved_url = await resolve_short_url(session, raw_url)
     except HTTPException:
         raise
+    except DomainPausedError as exc:
+        logger.warning("Short-link domain paused for %s: %s", raw_url, exc)
+        raise HTTPException(status_code=503, detail=str(exc))
     except Exception:  # noqa: BLE001
         logger.exception("resolve_short_url failed")
         raise HTTPException(status_code=502, detail="Could not resolve the product link")
@@ -237,7 +273,11 @@ async def create_watch(
         scraped = await scrape_product(session, canonical.canonical_url)
     except PriceNotFoundError:
         raise HTTPException(status_code=422, detail="Could not find a price for this product")
-    except BlockedError:
+    except DomainPausedError as exc:
+        logger.warning("Domain paused for %s: %s", canonical.canonical_url, exc)
+        raise HTTPException(status_code=503, detail=str(exc))
+    except BlockedError as exc:
+        logger.warning("BlockedError for %s: %s", canonical.canonical_url, exc)
         raise HTTPException(status_code=503, detail="Store temporarily blocked the request; try again later")
     except Exception:  # noqa: BLE001
         logger.exception("scrape_product failed")
@@ -363,16 +403,188 @@ async def create_watch(
     )
 
 
-def _count_priority_watches(db: Any, uid: str) -> int:
-    docs = (
-        db.collection("users")
-        .document(uid)
-        .collection("watches")
-        .where(filter=FieldFilter("is_priority", "==", True))
-        .limit(MAX_PRIORITY_WATCHES)
-        .get()
+# --------------------------------------------------------------------------- #
+# POST /api/v1/watch/client-snapshot (on-device Flipkart extraction)
+# --------------------------------------------------------------------------- #
+@api.post("/watch/client-snapshot", response_model=WatchResponse)
+async def save_client_snapshot(
+    body: ClientSnapshotRequest,
+    request: Request,
+    uid: str = Depends(get_current_uid),
+) -> WatchResponse:
+    db = request.app.state.db
+
+    raw_url = body.url.strip()
+    try:
+        canonical = canonicalize(raw_url)
+    except InvalidProductURL as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Unsupported or invalid product URL")
+
+    if canonical.domain != "flipkart.com":
+        raise HTTPException(status_code=400, detail="Only Flipkart product URLs are accepted here")
+
+    product_id = canonical.product_id
+    price = round(float(body.price), 2)
+    title = body.title.strip()
+    image_url = _sanitize_image_url(body.image_url)
+    currency = body.currency.strip().upper() or "INR"
+    in_stock = bool(body.in_stock)
+    is_priority = body.is_priority
+    target_price = body.target_price
+
+    def _run_transaction() -> tuple[dict[str, Any], Optional[float]]:
+        product_ref = db.collection("products").document(product_id)
+        w_ref = db.collection("users").document(uid).collection("watches").document(product_id)
+        watches_col = db.collection("users").document(uid).collection("watches")
+
+        @gcf.transactional
+        def _tx(transaction: gcf.Transaction) -> tuple[dict[str, Any], Optional[float]]:
+            now = _now()
+
+            # ---- reads ----
+            watch_snap = w_ref.get(transaction=transaction)
+            already_watching = watch_snap.exists
+
+            if not already_watching and is_priority:
+                priority_docs = list(
+                    watches_col.where(filter=FieldFilter("is_priority", "==", True))
+                    .limit(MAX_PRIORITY_WATCHES)
+                    .get(transaction=transaction)
+                )
+                if len(priority_docs) >= MAX_PRIORITY_WATCHES:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Priority limit reached ({MAX_PRIORITY_WATCHES} per user)",
+                    )
+
+            product_snap = product_ref.get(transaction=transaction)
+            old_price: Optional[float] = None
+
+            # ---- writes ----
+            if product_snap.exists:
+                existing_product = product_snap.to_dict() or {}
+                old_raw = existing_product.get("current_price")
+                old_price = float(old_raw) if old_raw is not None else None
+
+                subscriber_count = int(existing_product.get("subscriber_count") or 0)
+                priority_count = int(existing_product.get("priority_count") or 0)
+                if not already_watching:
+                    subscriber_count += 1
+                    if is_priority:
+                        priority_count += 1
+
+                updates: dict[str, Any] = {
+                    "subscriber_count": subscriber_count,
+                    "priority_count": priority_count,
+                    "poll_tier": _poll_tier(priority_count),
+                    "fetch_mode": "client",
+                    "last_checked_at": now,
+                }
+                if title and not existing_product.get("title"):
+                    updates["title"] = title
+                if image_url and not existing_product.get("image_url"):
+                    updates["image_url"] = image_url
+                if price != old_price:
+                    lowest = existing_product.get("lowest_price")
+                    highest = existing_product.get("highest_price")
+                    updates["current_price"] = price
+                    updates["lowest_price"] = price if lowest is None else min(float(lowest), price)
+                    updates["highest_price"] = price if highest is None else max(float(highest), price)
+                    updates["last_changed_at"] = now
+                if in_stock != existing_product.get("in_stock"):
+                    updates["in_stock"] = in_stock
+                transaction.update(product_ref, updates)
+                product_data = {**existing_product, **updates}
+            else:
+                existing_watch = watch_snap.to_dict() if already_watching else {}
+                watch_priority = bool(existing_watch.get("is_priority")) if already_watching else is_priority
+                priority_count = 1 if watch_priority else 0
+                product_data = {
+                    "product_id": product_id,
+                    "canonical_url": canonical.canonical_url,
+                    "domain": canonical.domain,
+                    "title": title,
+                    "image_url": image_url,
+                    "currency": currency,
+                    "current_price": price,
+                    "lowest_price": price,
+                    "highest_price": price,
+                    "in_stock": in_stock,
+                    "subscriber_count": 1,
+                    "poll_tier": _poll_tier(priority_count),
+                    "priority_count": priority_count,
+                    "fetch_mode": "client",
+                    "last_checked_at": now,
+                    "last_changed_at": now,
+                }
+                transaction.set(product_ref, product_data)
+
+            if already_watching:
+                existing_watch = watch_snap.to_dict() or {}
+                watch_updates: dict[str, Any] = {}
+                if target_price is not None:
+                    watch_updates["target_price"] = target_price
+                if not existing_watch.get("title") and (product_data.get("title") or title):
+                    watch_updates["title"] = product_data.get("title") or title
+                if not existing_watch.get("image_url") and (product_data.get("image_url") or image_url):
+                    watch_updates["image_url"] = product_data.get("image_url") or image_url
+                if watch_updates:
+                    transaction.update(w_ref, watch_updates)
+            else:
+                watch_data = {
+                    "product_id": product_id,
+                    "canonical_url": canonical.canonical_url,
+                    "title": product_data.get("title") or title,
+                    "image_url": product_data.get("image_url") or image_url,
+                    "currency": product_data.get("currency") or currency,
+                    "initial_price": price,
+                    "target_price": target_price,
+                    "alert_enabled": True,
+                    "is_priority": is_priority,
+                    "created_at": now,
+                }
+                transaction.set(w_ref, watch_data)
+
+            return product_data, old_price
+
+        return _tx(db.transaction())
+
+    try:
+        product_data, old_price = await asyncio.to_thread(_run_transaction)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("Client snapshot transaction failed")
+        raise HTTPException(status_code=500, detail="Failed to save watch")
+
+    if old_price is not None and price < old_price:
+        logger.info(
+            "Flipkart price drop detected for %s: %s -> %s",
+            product_id,
+            old_price,
+            price,
+        )
+        try:
+            await notify_price_drop(
+                product_id=product_id,
+                title=str(product_data.get("title") or title),
+                canonical_url=canonical.canonical_url,
+                old_price=old_price,
+                new_price=price,
+                currency=str(product_data.get("currency") or currency),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Notification failed for %s", product_id)
+
+    return WatchResponse(
+        product_id=product_id,
+        title=str(product_data.get("title") or ""),
+        image_url=str(product_data.get("image_url") or ""),
+        currency=str(product_data.get("currency") or ""),
+        current_price=product_data.get("current_price"),
+        in_stock=bool(product_data.get("in_stock")),
+        poll_tier=str(product_data.get("poll_tier") or "standard"),
     )
-    return len(list(docs))
 
 
 # --------------------------------------------------------------------------- #

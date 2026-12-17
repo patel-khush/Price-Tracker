@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import time
@@ -21,6 +22,8 @@ from bs4 import BeautifulSoup
 from curl_cffi.requests import AsyncSession
 
 from .normalizer import domain_of, host_of, is_known_store_host, is_short_link_host
+
+log = logging.getLogger(__name__)
 
 # ----------------------------------------------------------------------------- settings
 MAX_CONCURRENT_PER_DOMAIN = 2   # at most 2 simultaneous requests to one website
@@ -166,6 +169,11 @@ async def fetch_html(session: AsyncSession, url: str) -> str:
             raise ScrapeError(f"network error for {url}: {exc}") from exc
 
     status = response.status_code
+    html = response.text or ""
+    log.warning(
+        "FETCH %s -> status=%s len=%s snippet=%r",
+        response.url, status, len(html), html[:250],
+    )
     if status in BLOCK_STATUSES:
         guard.trip(f"HTTP {status}")
         raise BlockedError(f"{guard.domain} answered HTTP {status}")
@@ -173,7 +181,6 @@ async def fetch_html(session: AsyncSession, url: str) -> str:
         guard.record_failure()
         raise ScrapeError(f"HTTP {status} for {url}")
 
-    html = response.text
     if looks_like_captcha(html):
         guard.trip("captcha")
         raise BlockedError(f"{guard.domain} showed a CAPTCHA")
