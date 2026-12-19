@@ -1,21 +1,11 @@
 """worker.py - keeps prices fresh.
 
 * Active products come from ONE Firestore on_snapshot listener on
-  products where subscriber_count > 0 (initial load once, then only changes) - no polling of Firestore.
-* Two async polling loops: "priority" and "standard", intervals from env vars, with random jitter.
+  products where subscriber_count > 0 (initial load once, then only changes).
+* Two async polling loops: "priority" (default 300s) and "standard" (default 1800s).
 * Tier-3 (regex guess) readings must be seen twice in a row before anything is written or alerted.
-* Firestore is written ONLY when price or in_stock changes.
-
-Env vars (all optional):
-  PRIORITY_POLL_SECONDS   default 300
-  STANDARD_POLL_SECONDS   default 1800
-  POLL_JITTER_FRACTION    default 0.2   (0.2 = +/-20% random spread)
-  TIER3_CONFIRM_SECONDS   default 45    (delay before the confirming re-check)
-  PRIORITY_CONCURRENCY    default 3
-  STANDARD_CONCURRENCY    default 3
-  WORKER_TICK_SECONDS     default 2
-
-Standalone run:  python -m app.worker   (from the backend/ folder)
+* Firestore is written ONLY when price or in_stock changes (including a price_history entry).
+* Flipkart / fetch_mode="client" products are skipped (handled on-device via WorkManager).
 """
 
 from __future__ import annotations
@@ -48,7 +38,7 @@ from .scraper import (
 
 log = logging.getLogger("pricetracker.worker")
 
-PRICE_EPSILON = 0.005  # prices closer than half a paisa/cent are "the same"
+PRICE_EPSILON = 0.005
 MAX_BACKOFF_MULTIPLIER = 8
 
 
@@ -95,9 +85,9 @@ class Tracked:
     lowest_price: float | None
     highest_price: float | None
     in_stock: bool
-    next_due: float                 # time.monotonic() when the next poll is due
+    next_due: float
     failures: int = 0
-    pending: tuple[float | None, bool] | None = None  # unconfirmed tier-3 reading
+    pending: tuple[float | None, bool] | None = None
     in_flight: bool = False
 
 
@@ -120,17 +110,19 @@ class PriceWorker:
         self._loops: list[asyncio.Task] = []
         self._tasks: set[asyncio.Task] = set()
 
-    # ------------------------------------------------------------------ public API
     @property
     def active_count(self) -> int:
         return len(self._tracked)
 
     def health(self) -> dict[str, Any]:
-        return {"active_products": self.active_count, "domain_health": domain_health()}
+        return {
+            "active_products": self.active_count,
+            "priority_interval_seconds": self.priority_interval,
+            "standard_interval_seconds": self.standard_interval,
+            "domain_health": domain_health(),
+        }
 
     def add_product(self, product_id: str, data: dict[str, Any]) -> None:
-        """Called by POST /api/v1/watch (same event loop) so a new product is polled at once,
-        without waiting for the Firestore listener echo. Safe to call twice."""
         self._upsert(product_id, data)
 
     def remove_product(self, product_id: str) -> None:
@@ -146,7 +138,7 @@ class PriceWorker:
         query = self._db.collection("products").where(
             filter=FieldFilter("subscriber_count", ">", 0)
         )
-        self._listener = query.on_snapshot(self._on_snapshot)  # runs in its own thread
+        self._listener = query.on_snapshot(self._on_snapshot)
 
         self._loops = [
             asyncio.create_task(
@@ -162,7 +154,12 @@ class PriceWorker:
             await asyncio.wait_for(self._ready.wait(), timeout=30)
         except asyncio.TimeoutError:
             log.warning("Initial Firestore snapshot not received within 30s; continuing.")
-        log.info("Worker started with %d active products", self.active_count)
+        log.info(
+            "Worker started with %d active products (priority=%ss, standard=%ss)",
+            self.active_count,
+            int(self.priority_interval),
+            int(self.standard_interval),
+        )
 
     async def stop(self) -> None:
         if self._listener is not None:
@@ -186,9 +183,7 @@ class PriceWorker:
             self._session = None
         log.info("Worker stopped")
 
-    # ------------------------------------------------------------------ Firestore listener
     def _on_snapshot(self, docs: Any, changes: Any, read_time: Any) -> None:
-        """Runs in the Firestore listener THREAD: copy the data, then hand it to the event loop."""
         try:
             payload = [
                 (change.type.name, change.document.id, change.document.to_dict() or {})
@@ -203,7 +198,7 @@ class PriceWorker:
         for kind, product_id, data in payload:
             if kind == "REMOVED":
                 self._tracked.pop(product_id, None)
-            else:  # ADDED or MODIFIED
+            else:
                 self._upsert(product_id, data)
         if self._ready is not None and not self._ready.is_set():
             self._ready.set()
@@ -225,13 +220,14 @@ class PriceWorker:
         if data.get("fetch_mode") == "client" or domain == "flipkart.com" or domain.endswith(".flipkart.com"):
             self._tracked.pop(product_id, None)
             return
+
         tier = "priority" if data.get("poll_tier") == "priority" else "standard"
         now = time.monotonic()
         existing = self._tracked.get(product_id)
 
         fields = {
             "canonical_url": url,
-            "domain": data.get("domain") or domain_of(url),
+            "domain": domain,
             "title": data.get("title") or "",
             "currency": data.get("currency") or "INR",
             "current_price": _to_float(data.get("current_price")),
@@ -244,7 +240,7 @@ class PriceWorker:
             self._tracked[product_id] = Tracked(
                 product_id=product_id,
                 tier=tier,
-                next_due=now + random.uniform(5.0, max(interval, 6.0)),  # spread startup load
+                next_due=now + random.uniform(5.0, max(interval, 6.0)),
                 **fields,
             )
             return
@@ -253,10 +249,9 @@ class PriceWorker:
             setattr(existing, name, value)
         if existing.tier != tier:
             existing.tier = tier
-            if tier == "priority":  # promoted: poll soon
+            if tier == "priority":
                 existing.next_due = min(existing.next_due, now + self._jittered(self.priority_interval))
 
-    # ------------------------------------------------------------------ polling loops
     async def _tier_loop(self, tier: str, semaphore: asyncio.Semaphore) -> None:
         while True:
             now = time.monotonic()
@@ -275,7 +270,7 @@ class PriceWorker:
         try:
             async with semaphore:
                 if self._tracked.get(item.product_id) is not item:
-                    return  # unsubscribed while waiting
+                    return
                 try:
                     result = await scrape_product(self._session, item.canonical_url)
                 except (BlockedError, DomainPausedError) as exc:
@@ -305,7 +300,6 @@ class PriceWorker:
         item.failures += 1
         self._schedule_normal(item, min(2 ** item.failures, MAX_BACKOFF_MULTIPLIER))
 
-    # ------------------------------------------------------------------ result handling
     async def _handle_result(self, item: Tracked, result: ScrapeResult) -> None:
         new_price = result.price if result.price is not None else item.current_price
         price_changed = result.price is not None and not _same_price(result.price, item.current_price)
@@ -347,6 +341,7 @@ class PriceWorker:
             "last_changed_at": gcf.SERVER_TIMESTAMP,
         }
         lowest, highest = item.lowest_price, item.highest_price
+        recorded_price = new_price if price_changed else old_price
         if price_changed and new_price is not None:
             lowest = new_price if lowest is None else min(lowest, new_price)
             highest = new_price if highest is None else max(highest, new_price)
@@ -355,13 +350,25 @@ class PriceWorker:
                     "current_price": new_price,
                     "lowest_price": lowest,
                     "highest_price": highest,
-                    "last_checked_at": gcf.SERVER_TIMESTAMP,  # schema: only updated on price change
+                    "last_checked_at": gcf.SERVER_TIMESTAMP,
                 }
             )
 
         doc_ref = self._db.collection("products").document(item.product_id)
+        history_ref = doc_ref.collection("price_history").document()
+        batch = self._db.batch()
+        batch.update(doc_ref, update)
+        batch.set(
+            history_ref,
+            {
+                "price": recorded_price,
+                "in_stock": result.in_stock,
+                "source": "server",
+                "recorded_at": gcf.SERVER_TIMESTAMP,
+            },
+        )
         try:
-            await asyncio.to_thread(doc_ref.update, update)
+            await asyncio.to_thread(batch.commit)
         except NotFound:
             log.warning("Product %s no longer exists; dropping it", item.product_id[:8])
             self._tracked.pop(item.product_id, None)
@@ -399,7 +406,6 @@ class PriceWorker:
                 log.exception("Notification failed for %s", item.product_id[:8])
 
 
-# ---------------------------------------------------------------------- standalone entry point
 async def _main() -> None:
     worker = PriceWorker()
     await worker.start()

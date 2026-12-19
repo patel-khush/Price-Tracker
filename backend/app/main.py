@@ -38,7 +38,18 @@ from app.worker import PriceWorker  # noqa: E402
 
 logger = logging.getLogger("pricetracker.main")
 
-MAX_PRIORITY_WATCHES = 2
+MAX_PRIORITY_WATCHES = 5
+PRICE_EPSILON = 0.005
+
+
+def _configure_app_logging() -> None:
+    pt_logger = logging.getLogger("pricetracker")
+    pt_logger.setLevel(logging.INFO)
+    if not pt_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        pt_logger.addHandler(handler)
+    pt_logger.propagate = False
 
 
 # --------------------------------------------------------------------------- #
@@ -46,13 +57,7 @@ MAX_PRIORITY_WATCHES = 2
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    pt_logger = logging.getLogger("pricetracker")
-    pt_logger.setLevel(logging.INFO)
-    if not pt_logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
-        pt_logger.addHandler(handler)
-        pt_logger.propagate = False
+    _configure_app_logging()
     ensure_firebase_app()
     app.state.db = fb_firestore.client()
     app.state.session = create_session()
@@ -77,7 +82,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     logger.exception("Failed to close scraper session")
 
 
-app = FastAPI(title="Price Tracker API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Price Tracker API", version="1.1.0", lifespan=lifespan)
 
 
 # --------------------------------------------------------------------------- #
@@ -121,7 +126,7 @@ api = APIRouter(prefix="/api/v1", dependencies=[Depends(get_current_uid)])
 # --------------------------------------------------------------------------- #
 class WatchRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
-    target_price: Optional[float] = Field(default=None, ge=0)
+    target_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     is_priority: bool = False
 
 
@@ -134,6 +139,12 @@ class ClientSnapshotRequest(BaseModel):
     target_price: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
     currency: str = Field(default="INR", min_length=1, max_length=8)
     is_priority: bool = False
+
+
+class WatchUpdateRequest(BaseModel):
+    target_price: Optional[float] = Field(default=None, ge=0, le=1_000_000_000, allow_inf_nan=False)
+    clear_target_price: bool = False
+    is_priority: Optional[bool] = None
 
 
 class WatchResponse(BaseModel):
@@ -206,6 +217,19 @@ def _poll_tier(priority_count: int) -> str:
     return "priority" if priority_count > 0 else "standard"
 
 
+def _same_price(a: Optional[float], b: Optional[float]) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return abs(float(a) - float(b)) < PRICE_EPSILON
+
+
+def _to_float(value: Any) -> Optional[float]:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _sanitize_image_url(raw: Optional[str]) -> str:
     if not raw:
         return ""
@@ -213,6 +237,15 @@ def _sanitize_image_url(raw: Optional[str]) -> str:
     if urlsplit(cleaned).scheme.lower() in ("http", "https"):
         return cleaned
     return ""
+
+
+def _is_client_managed(product_data: dict[str, Any]) -> bool:
+    domain = str(product_data.get("domain") or "").lower()
+    return (
+        product_data.get("fetch_mode") == "client"
+        or domain == "flipkart.com"
+        or domain.endswith(".flipkart.com")
+    )
 
 
 def _count_priority_watches(db: Any, uid: str) -> int:
@@ -225,6 +258,45 @@ def _count_priority_watches(db: Any, uid: str) -> int:
         .get()
     )
     return len(list(docs))
+
+
+def _record_history(
+    transaction: gcf.Transaction,
+    product_ref: Any,
+    price: Optional[float],
+    in_stock: bool,
+    source: str,
+    now: datetime,
+) -> None:
+    history_ref = product_ref.collection("price_history").document()
+    transaction.set(
+        history_ref,
+        {
+            "price": price,
+            "in_stock": bool(in_stock),
+            "source": source,
+            "recorded_at": now,
+        },
+    )
+
+
+def _delete_price_history_if_orphaned(db: Any, product_id: str, batch_size: int = 400) -> int:
+    product_ref = db.collection("products").document(product_id)
+    if product_ref.get().exists:
+        # Guard in case someone re-added the exact same product right after delete
+        return 0
+    history_col = product_ref.collection("price_history")
+    deleted = 0
+    while True:
+        docs = list(history_col.limit(batch_size).stream())
+        if not docs:
+            break
+        batch = db.batch()
+        for doc in docs:
+            batch.delete(doc.reference)
+        batch.commit()
+        deleted += len(docs)
+    return deleted
 
 
 # --------------------------------------------------------------------------- #
@@ -290,13 +362,13 @@ async def create_watch(
         logger.exception("scrape_product failed")
         raise HTTPException(status_code=502, detail="Failed to fetch product details")
 
-    price = float(scraped.price) if scraped.price is not None else None
+    price = round(float(scraped.price), 2) if scraped.price is not None else None
     title = scraped.title or ""
     image_url = scraped.image_url or ""
     currency = scraped.currency or ""
     in_stock = bool(scraped.in_stock)
     is_priority = body.is_priority
-    target_price = body.target_price
+    target_price = round(float(body.target_price), 2) if body.target_price is not None else None
 
     def _run_transaction() -> dict[str, Any]:
         product_ref = db.collection("products").document(product_id)
@@ -329,6 +401,9 @@ async def create_watch(
             # ---- writes ----
             if product_snap.exists:
                 existing_product = product_snap.to_dict() or {}
+                old_price = _to_float(existing_product.get("current_price"))
+                old_stock = bool(existing_product.get("in_stock", True))
+
                 subscriber_count = int(existing_product.get("subscriber_count") or 0) + 1
                 priority_count = int(existing_product.get("priority_count") or 0) + (1 if is_priority else 0)
                 updates: dict[str, Any] = {
@@ -336,17 +411,29 @@ async def create_watch(
                     "priority_count": priority_count,
                     "poll_tier": _poll_tier(priority_count),
                 }
-                if price is not None and price != existing_product.get("current_price"):
-                    lowest = existing_product.get("lowest_price")
-                    highest = existing_product.get("highest_price")
+                price_changed = price is not None and not _same_price(price, old_price)
+                stock_changed = in_stock != old_stock
+                if price_changed:
+                    lowest = _to_float(existing_product.get("lowest_price"))
+                    highest = _to_float(existing_product.get("highest_price"))
                     updates["current_price"] = price
-                    updates["lowest_price"] = price if lowest is None else min(float(lowest), price)
-                    updates["highest_price"] = price if highest is None else max(float(highest), price)
+                    updates["lowest_price"] = price if lowest is None else min(lowest, price)
+                    updates["highest_price"] = price if highest is None else max(highest, price)
                     updates["last_checked_at"] = now
                     updates["last_changed_at"] = now
-                if in_stock != existing_product.get("in_stock"):
+                if stock_changed:
                     updates["in_stock"] = in_stock
+                    updates["last_changed_at"] = now
                 transaction.update(product_ref, updates)
+                if price_changed or stock_changed:
+                    _record_history(
+                        transaction,
+                        product_ref,
+                        price if price is not None else old_price,
+                        in_stock,
+                        "server",
+                        now,
+                    )
                 product_data = {**existing_product, **updates}
             else:
                 priority_count = 1 if is_priority else 0
@@ -364,10 +451,12 @@ async def create_watch(
                     "subscriber_count": 1,
                     "poll_tier": _poll_tier(priority_count),
                     "priority_count": priority_count,
+                    "fetch_mode": "server",
                     "last_checked_at": now,
                     "last_changed_at": now,
                 }
                 transaction.set(product_ref, product_data)
+                _record_history(transaction, product_ref, price, in_stock, "server", now)
 
             watch_data = {
                 "product_id": product_id,
@@ -437,7 +526,7 @@ async def save_client_snapshot(
     currency = body.currency.strip().upper() or "INR"
     in_stock = bool(body.in_stock)
     is_priority = body.is_priority
-    target_price = body.target_price
+    target_price = round(float(body.target_price), 2) if body.target_price is not None else None
 
     def _run_transaction() -> tuple[dict[str, Any], Optional[float]]:
         product_ref = db.collection("products").document(product_id)
@@ -470,8 +559,8 @@ async def save_client_snapshot(
             # ---- writes ----
             if product_snap.exists:
                 existing_product = product_snap.to_dict() or {}
-                old_raw = existing_product.get("current_price")
-                old_price = float(old_raw) if old_raw is not None else None
+                old_price = _to_float(existing_product.get("current_price"))
+                old_stock = bool(existing_product.get("in_stock", True))
 
                 subscriber_count = int(existing_product.get("subscriber_count") or 0)
                 priority_count = int(existing_product.get("priority_count") or 0)
@@ -491,16 +580,23 @@ async def save_client_snapshot(
                     updates["title"] = title
                 if image_url and not existing_product.get("image_url"):
                     updates["image_url"] = image_url
-                if price != old_price:
-                    lowest = existing_product.get("lowest_price")
-                    highest = existing_product.get("highest_price")
+
+                price_changed = not _same_price(price, old_price)
+                stock_changed = in_stock != old_stock
+                if price_changed:
+                    lowest = _to_float(existing_product.get("lowest_price"))
+                    highest = _to_float(existing_product.get("highest_price"))
                     updates["current_price"] = price
-                    updates["lowest_price"] = price if lowest is None else min(float(lowest), price)
-                    updates["highest_price"] = price if highest is None else max(float(highest), price)
+                    updates["lowest_price"] = price if lowest is None else min(lowest, price)
+                    updates["highest_price"] = price if highest is None else max(highest, price)
                     updates["last_changed_at"] = now
-                if in_stock != existing_product.get("in_stock"):
+                if stock_changed:
                     updates["in_stock"] = in_stock
+                    updates["last_changed_at"] = now
+
                 transaction.update(product_ref, updates)
+                if price_changed or stock_changed:
+                    _record_history(transaction, product_ref, price, in_stock, "client", now)
                 product_data = {**existing_product, **updates}
             else:
                 existing_watch = watch_snap.to_dict() if already_watching else {}
@@ -525,12 +621,11 @@ async def save_client_snapshot(
                     "last_changed_at": now,
                 }
                 transaction.set(product_ref, product_data)
+                _record_history(transaction, product_ref, price, in_stock, "client", now)
 
             if already_watching:
                 existing_watch = watch_snap.to_dict() or {}
                 watch_updates: dict[str, Any] = {}
-                if target_price is not None:
-                    watch_updates["target_price"] = target_price
                 if not existing_watch.get("title") and (product_data.get("title") or title):
                     watch_updates["title"] = product_data.get("title") or title
                 if not existing_watch.get("image_url") and (product_data.get("image_url") or image_url):
@@ -567,7 +662,7 @@ async def save_client_snapshot(
     if old_price is not None and price < old_price:
         logger.info(
             "Flipkart price drop detected for %s: %s -> %s",
-            product_id,
+            product_id[:8],
             old_price,
             price,
         )
@@ -581,7 +676,7 @@ async def save_client_snapshot(
                 currency=str(product_data.get("currency") or currency),
             )
         except Exception:  # noqa: BLE001
-            logger.exception("Notification failed for %s", product_id)
+            logger.exception("Notification failed for %s", product_id[:8])
 
     return WatchResponse(
         product_id=product_id,
@@ -590,6 +685,101 @@ async def save_client_snapshot(
         currency=str(product_data.get("currency") or ""),
         current_price=product_data.get("current_price"),
         in_stock=bool(product_data.get("in_stock")),
+        poll_tier=str(product_data.get("poll_tier") or "standard"),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# PATCH /api/v1/watch/{product_id} (edit target_price / priority safely)
+# --------------------------------------------------------------------------- #
+@api.patch("/watch/{product_id}", response_model=WatchResponse)
+async def update_watch(
+    product_id: str,
+    body: WatchUpdateRequest,
+    request: Request,
+    uid: str = Depends(get_current_uid),
+) -> WatchResponse:
+    db = request.app.state.db
+    worker: PriceWorker = request.app.state.worker
+
+    if not product_id or "/" in product_id or len(product_id) > 512:
+        raise HTTPException(status_code=400, detail="Invalid product_id")
+
+    def _run_transaction() -> tuple[dict[str, Any], dict[str, Any]]:
+        product_ref = db.collection("products").document(product_id)
+        w_ref = db.collection("users").document(uid).collection("watches").document(product_id)
+        watches_col = db.collection("users").document(uid).collection("watches")
+
+        @gcf.transactional
+        def _tx(transaction: gcf.Transaction) -> tuple[dict[str, Any], dict[str, Any]]:
+            watch_snap = w_ref.get(transaction=transaction)
+            if not watch_snap.exists:
+                raise HTTPException(status_code=404, detail="Watch not found")
+            product_snap = product_ref.get(transaction=transaction)
+
+            watch = watch_snap.to_dict() or {}
+            product = product_snap.to_dict() or {}
+            was_priority = bool(watch.get("is_priority"))
+
+            watch_updates: dict[str, Any] = {}
+            product_updates: dict[str, Any] = {}
+
+            if body.clear_target_price:
+                watch_updates["target_price"] = None
+            elif body.target_price is not None:
+                watch_updates["target_price"] = round(float(body.target_price), 2)
+
+            if body.is_priority is not None and body.is_priority != was_priority:
+                if body.is_priority:
+                    priority_docs = list(
+                        watches_col.where(filter=FieldFilter("is_priority", "==", True))
+                        .limit(MAX_PRIORITY_WATCHES)
+                        .get(transaction=transaction)
+                    )
+                    if len(priority_docs) >= MAX_PRIORITY_WATCHES:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Priority limit reached ({MAX_PRIORITY_WATCHES} per user)",
+                        )
+                watch_updates["is_priority"] = body.is_priority
+                if product_snap.exists:
+                    delta = 1 if body.is_priority else -1
+                    new_priority_count = max(0, int(product.get("priority_count") or 0) + delta)
+                    product_updates["priority_count"] = new_priority_count
+                    product_updates["poll_tier"] = _poll_tier(new_priority_count)
+
+            if watch_updates:
+                transaction.update(w_ref, watch_updates)
+                watch = {**watch, **watch_updates}
+            if product_updates and product_snap.exists:
+                transaction.update(product_ref, product_updates)
+                product = {**product, **product_updates}
+
+            return product, watch
+
+        return _tx(db.transaction())
+
+    try:
+        product_data, watch_data = await asyncio.to_thread(_run_transaction)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("Update watch transaction failed")
+        raise HTTPException(status_code=500, detail="Failed to update watch")
+
+    if product_data and not _is_client_managed(product_data):
+        try:
+            worker.add_product(product_id, product_data)
+        except Exception:  # noqa: BLE001
+            logger.exception("worker.add_product failed on update for %s", product_id)
+
+    return WatchResponse(
+        product_id=product_id,
+        title=str(product_data.get("title") or watch_data.get("title") or ""),
+        image_url=str(product_data.get("image_url") or watch_data.get("image_url") or ""),
+        currency=str(product_data.get("currency") or watch_data.get("currency") or ""),
+        current_price=product_data.get("current_price"),
+        in_stock=bool(product_data.get("in_stock", True)),
         poll_tier=str(product_data.get("poll_tier") or "standard"),
     )
 
@@ -636,6 +826,10 @@ async def delete_watch(
             if was_priority:
                 priority_count = max(0, priority_count - 1)
 
+            if subscriber_count <= 0:
+                transaction.delete(product_ref)
+                return 0
+
             transaction.update(
                 product_ref,
                 {
@@ -661,8 +855,13 @@ async def delete_watch(
             worker.remove_product(product_id)
         except Exception:  # noqa: BLE001
             logger.exception("worker.remove_product failed for %s", product_id)
+        try:
+            removed_history = await asyncio.to_thread(_delete_price_history_if_orphaned, db, product_id)
+            logger.info("Deleted product %s and %d history rows", product_id[:8], removed_history)
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed deleting price_history for %s", product_id[:8])
 
-    return {"status": "deleted", "product_id": product_id}
+    return {"status": "deleted", "product_id": product_id, "product_removed": remaining <= 0}
 
 
 # --------------------------------------------------------------------------- #
