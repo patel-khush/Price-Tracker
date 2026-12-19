@@ -46,6 +46,13 @@ MAX_PRIORITY_WATCHES = 2
 # --------------------------------------------------------------------------- #
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    pt_logger = logging.getLogger("pricetracker")
+    pt_logger.setLevel(logging.INFO)
+    if not pt_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        pt_logger.addHandler(handler)
+        pt_logger.propagate = False
     ensure_firebase_app()
     app.state.db = fb_firestore.client()
     app.state.session = create_session()
